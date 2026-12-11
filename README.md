@@ -41,3 +41,34 @@ python ddpg/deploy_infer_ddpg.py --model ddpg_actor_store2_item261052.pt --stock
 
 The checkpoint bundled under `ddpg/` predates the ordering fee and held-out
 split. Use a newly trained checkpoint to compare DDPG against DQN and SAC.
+
+## (s, S) baselines and PPO
+
+Both folders are self-contained (each has its own `config.py`). If a setting
+changes, update `config.py` in **both** `sS_baselines/` and `ppo/`.
+
+Install the dependencies:
+
+    python -m pip install numpy pandas torch gymnasium stable-baselines3
+
+Run the baselines (store 2, item 261052 is the fast item; store 25, item 103665 is the slow item):
+
+    cd sS_baselines
+    python baseline_1_bread_slow_item.py
+    python baseline_2_fast_item_naive_sS.py
+    python baseline_3_fast_item_fair_sS.py
+    python baseline_4_fast_item_grid_search.py
+
+Baseline 4 tunes (s, S) on the train period only and reports the best pair
+on ALL DAYS and on TEST. Train PPO and compare it against that (s, S):
+
+    cd ppo
+    python train_ppo.py
+
+Set `DATA_FOLDER` in `config.py` to the folder containing `train.csv`.
+The first run caches the filtered demand series in `cache/`.
+
+Settings (same as DQN, SAC and DDPG): holding cost 0.5 per unit per day,
+stockout cost 3 per unit, ordering cost 20 + 0.1 per unit received,
+start stock 100, max stock 300, max order 300, train before 2017-01-01 and
+test from 2017-01-01 onwards.
