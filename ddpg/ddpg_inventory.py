@@ -1,29 +1,8 @@
-"""
-DDPG Inventory Policy - Corporacion Favorita (Store 2, Item 261052)
-====================================================================
-Learns a CONTINUOUS ordering policy with DDPG, built directly against
-shared_inventory_env.py so it doesn't inherit any of the timing/cost
-inconsistencies documented in project_plan_ddpg_inventory.md (section 3).
+"""Train and benchmark a continuous DDPG policy for Favorita inventory.
 
-Per that plan (section 1's framing table): DDPG is the only continuous-
-action method in this comparison. PPO is discrete (11-way, steps of 10),
-same as DQN just coarser - so this is not "on-policy vs off-policy at
-matched action granularity," it's a test of whether relaxing the
-discretization helps. Say that explicitly in the writeup.
-
-Install once:  pip install torch pandas numpy
-
-Architecture mirrors dqn_inventory.py / deploy_infer.py (project plan,
-section 5.2):
-  - Actor:  3 -> 64 -> 64 -> 1, tanh output scaled/shifted into [0, 100]
-  - Critic: concat(state, action) -> 64 -> 64 -> 1  (Q-value estimate)
-  - Target actor + target critic, Polyak (soft) updates every step
-  - Replay buffer: same deque-based structure as DQN's, reused as-is
-  - Exploration: Ornstein-Uhlenbeck noise on the actor's output during
-    training (better fit than plain Gaussian since demand is
-    autocorrelated day-to-day) - replaces DQN's epsilon-greedy
-  - Training structure: same episodic setup as DQN (random start index,
-    EPISODE_LENGTH=180 bootstrapped windows)
+Training uses up to 180-day episodes before 2017-01-01. Deterministic
+evaluation reports all days and the held-out period with the same cost
+convention used by the DQN and SAC scripts.
 """
 
 import argparse
@@ -40,8 +19,7 @@ import torch.optim as optim
 from shared_inventory_env import (
     InventoryEnv,
     load_demand_series,
-    HOLDING_COST_PER_UNIT,
-    STOCKOUT_COST_PER_UNIT,
+    load_prepared_demand,
     START_STOCK,
     MAX_STOCK,
     MAX_ORDER_QTY,
@@ -53,6 +31,7 @@ from shared_inventory_env import (
 TRAIN_CSV = "train.csv"
 STORE_NBR = 2
 ITEM_NBR = 261052
+SPLIT_DATE = "2017-01-01"
 
 EPISODES        = 6000           # tune as needed; DQN used 6000 for its final run
 EPISODE_LENGTH  = 180            # ~6 months per training episode (bootstrapped window),
@@ -166,8 +145,8 @@ class ReplayBuffer:
 # ----------------------------------------------------------------------
 # 4. TRAINING LOOP
 # ----------------------------------------------------------------------
-def train_ddpg(demand_series):
-    env = InventoryEnv(demand_series, episode_length=EPISODE_LENGTH, random_start=True)
+def train_ddpg(demand_series, train_end_idx, episodes=EPISODES):
+    env = InventoryEnv(demand_series, episode_length=EPISODE_LENGTH, end_idx=train_end_idx)
 
     actor = Actor(STATE_DIM).to(DEVICE)
     target_actor = Actor(STATE_DIM).to(DEVICE)
@@ -183,7 +162,7 @@ def train_ddpg(demand_series):
     buffer = ReplayBuffer(BUFFER_SIZE)
     noise = OUNoise()
 
-    for ep in range(EPISODES):
+    for ep in range(episodes):
         # Anneal OU noise sigma over training, same spirit as DQN's epsilon decay
         frac = min(1.0, ep / OU_SIGMA_DECAY_EPISODES)
         noise.sigma = OU_SIGMA_START + frac * (OU_SIGMA_END - OU_SIGMA_START)
@@ -192,7 +171,7 @@ def train_ddpg(demand_series):
         state = env.reset()
         ep_reward = 0.0
 
-        for _ in range(EPISODE_LENGTH):
+        for _ in range(env.episode_length):
             with torch.no_grad():
                 s_tensor = torch.tensor(state, dtype=torch.float32, device=DEVICE).unsqueeze(0)
                 action = actor(s_tensor).item()
@@ -246,70 +225,96 @@ def train_ddpg(demand_series):
 
 
 # ----------------------------------------------------------------------
-# 5. GREEDY EVALUATION OVER THE FULL DEMAND SEQUENCE (matches DQN/(s,S) format)
+# 5. DETERMINISTIC EVALUATION
 # ----------------------------------------------------------------------
-def evaluate(actor, demand_series):
-    env = InventoryEnv(demand_series, episode_length=len(demand_series), random_start=False)
-    state = env.reset(start_idx=0, start_stock=START_STOCK)
+def evaluate(actor, demand_series, start_idx, end_idx, label, log_path):
+    n_days = end_idx - start_idx
+    env = InventoryEnv(demand_series, episode_length=n_days,
+                       random_start=False, end_idx=end_idx)
+    state = env.reset(start_idx=start_idx, start_stock=START_STOCK)
+    actor.eval()
 
     log_rows = []
-    total_holding = 0.0
-    total_stockout_cost = 0.0
-    total_ordered = 0.0
-
+    total_reward = 0.0
     done = False
     while not done:
         with torch.no_grad():
-            s_tensor = torch.tensor(state, dtype=torch.float32, device=DEVICE).unsqueeze(0)
-            order_qty = actor(s_tensor).item()  # deterministic, no noise at eval time
-
+            obs = torch.tensor(state, dtype=torch.float32, device=DEVICE).unsqueeze(0)
+            order_qty = actor(obs).item()
         state, reward, done, info = env.step(order_qty)
-
-        total_holding += info["holding_cost"]
-        total_stockout_cost += info["stockout_cost"]
-        total_ordered += info["order_qty"]
-
+        total_reward += reward
         log_rows.append(info)
 
-    total_cost = total_holding + total_stockout_cost
+    log = pd.DataFrame(log_rows)
+    total_demand = log["demand"].sum()
+    fill_rate = 100.0 * (1.0 - log["shortfall"].sum() / max(total_demand, 1e-6))
+    summary = {
+        "total_cost": log["total_cost"].sum(),
+        "cost_per_day": log["total_cost"].mean(),
+        "holding_cost": log["holding_cost"].sum(),
+        "stockout_cost": log["stockout_cost"].sum(),
+        "ordering_cost": log["ordering_cost"].sum(),
+        "orders_placed": int((log["ordering_cost"] > 0).sum()),
+        "total_units_ordered": log["order_qty"].sum(),
+        "stockout_rate_pct": 100.0 * (log["shortfall"] > 0).mean(),
+        "fill_rate_pct": fill_rate,
+        "total_reward": total_reward,
+    }
 
-    print("\n--- RESULTS: FAST ITEM, DDPG ---")
-    print(f"Total cost:      {total_cost:,.2f}")
-    print(f"  - Holding cost:  {total_holding:,.2f}")
-    print(f"  - Stockout cost: {total_stockout_cost:,.2f}")
-    print(f"Total units ordered: {total_ordered:,.2f}")
-
-    log_df = pd.DataFrame(log_rows)
-    print("\nFirst 10 days of simulation log:")
-    print(log_df.head(10).to_string(index=False))
-
-    out_path = "log_2_fast_item_DDPG.csv"
-    log_df.to_csv(out_path, index=False)
-    print(f"\nFull day-by-day log (all days) saved to {out_path}")
-
-    return total_cost, log_df
+    log.to_csv(log_path, index=False)
+    print(f"\n--- RESULTS: {label}, DDPG ({n_days} days) ---")
+    print(f"Total cost:        {summary['total_cost']:,.2f}")
+    print(f"Cost per day:      {summary['cost_per_day']:,.4f}")
+    print(f"  - Holding cost:  {summary['holding_cost']:,.2f}")
+    print(f"  - Stockout cost: {summary['stockout_cost']:,.2f}")
+    print(f"  - Ordering cost: {summary['ordering_cost']:,.2f}  ({summary['orders_placed']} orders)")
+    print(f"Total units ordered: {summary['total_units_ordered']:,.2f}")
+    print(f"Stockout rate:     {summary['stockout_rate_pct']:.3f}%")
+    print(f"Fill rate:         {summary['fill_rate_pct']:.3f}%")
+    print(f"Total reward:      {summary['total_reward']:.2f}")
+    print(f"Day-by-day log saved to {log_path}")
+    return summary
 
 
-# ----------------------------------------------------------------------
-# 6. MAIN
-# ----------------------------------------------------------------------
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train the DDPG inventory policy")
-    parser.add_argument("--csv", default=TRAIN_CSV, help="Path to Favorita train.csv")
+def main():
+    parser = argparse.ArgumentParser(description="Train and evaluate the DDPG inventory policy")
+    data = parser.add_mutually_exclusive_group()
+    data.add_argument("--csv", default=TRAIN_CSV, help="Path to raw Favorita train.csv")
+    data.add_argument("--demand", help="Path to the daily demand CSV prepared for SAC")
+    parser.add_argument("--episodes", type=int, default=EPISODES, help="Training episodes")
+    parser.add_argument("--save", default="ddpg_actor_store2_item261052.pt", help="Actor checkpoint")
+    parser.add_argument("--log_all", default="log_2_fast_item_DDPG_ALL.csv", help="All-days log")
+    parser.add_argument("--log_test", default="log_2_fast_item_DDPG_TEST.csv", help="Held-out log")
     args = parser.parse_args()
-    demand_series = load_demand_series(args.csv, STORE_NBR, ITEM_NBR, reindex_calendar=True)
+    if args.episodes < 1:
+        parser.error("--episodes must be positive")
 
-    print(f"\nRunning DDPG policy over {len(demand_series)} days [LEARNED policy]...")
-    print("Training...")
-    actor = train_ddpg(demand_series)
+    try:
+        if args.demand is None:
+            demand_series, dates = load_demand_series(args.csv, STORE_NBR, ITEM_NBR)
+        else:
+            demand_series, dates = load_prepared_demand(args.demand)
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    evaluate(actor, demand_series)
+    n_days = len(demand_series)
+    split_idx = int(dates.searchsorted(pd.Timestamp(SPLIT_DATE)))
+    if not 0 < split_idx < n_days:
+        parser.error(f"Demand data must include days before and on or after {SPLIT_DATE}.")
 
-    # Save the trained actor so future runs can skip retraining (see deploy_infer_ddpg.py)
-    MODEL_PATH = "ddpg_actor_store2_item261052.pt"
+    print(f"Train: days 0..{split_idx - 1} (before {SPLIT_DATE}) | "
+          f"Test: days {split_idx}..{n_days - 1} ({n_days - split_idx} days)")
+    actor = train_ddpg(demand_series, split_idx, args.episodes)
+    evaluate(actor, demand_series, 0, n_days, "ALL DAYS", args.log_all)
+    evaluate(actor, demand_series, split_idx, n_days, "TEST", args.log_test)
+
     torch.save({
         "state_dict": actor.state_dict(),
         "max_stock": MAX_STOCK,
         "max_order_qty": MAX_ORDER_QTY,
-    }, MODEL_PATH)
-    print(f"\nSaved trained actor to {MODEL_PATH}")
+    }, args.save)
+    print(f"\nSaved trained actor to {args.save}")
+
+
+if __name__ == "__main__":
+    main()
