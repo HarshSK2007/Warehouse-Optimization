@@ -35,7 +35,7 @@ def make_env(demand_csv, episode_length=None, end_idx=None, random_start=True):
         InventoryEnv(
             demand_csv=demand_csv,
             max_inventory=300.0,
-            max_order_qty=100.0,
+            max_order_qty=300.0,
             holding_cost_per_unit=0.5,
             stockout_penalty_per_unit=3.0,
             ordering_cost=20.0,
