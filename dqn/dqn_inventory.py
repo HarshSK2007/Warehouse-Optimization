@@ -43,8 +43,8 @@ ORDER_COST_PER_UNIT    = 0.1     # c: extra cost per unit ordered  -> order cost
 SPLIT_DATE     = "2017-01-01"    # train: before this date, test: this date onwards
 START_STOCK    = 100
 
-ORDER_ACTIONS  = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70,
-                  75, 80, 85, 90, 95, 100, 110, 120]
+ORDER_ACTIONS = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100,110, 120, 130, 140, 150, 160, 
+                170, 180, 190, 200, 210, 220, 230, 240, 250, 260, 270, 280, 290, 300]
 MAX_STOCK      = 300
 
 EPISODES        = 6000
